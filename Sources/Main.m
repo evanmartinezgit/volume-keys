@@ -46,7 +46,7 @@ static BOOL software(int value) {
     showLevel(0,@"Check audio permission");
     return NO;
 }
-static void selectOutput(void) {
+static void selectOutput(BOOL retryDisplay) {
     forgetRoute();
     device=currentOutput();
     outputName=stringProperty(device,kAudioObjectPropertyName);
@@ -59,6 +59,17 @@ static void selectOutput(void) {
     }
     monitor=[Monitor monitorFor:device];
     if(currentOutput()!=device) return;
+    // At sign-in or wake, audio can appear before the display answers DDC.
+    // Give the display one more chance before activating any saved software tap.
+    if(retryDisplay && !monitor && displayAudio(device)) {
+        unsigned version=routeVersion;
+        mode=@"Checking display";
+        report(nil);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,1200*NSEC_PER_MSEC),worker,^{
+            if(version==routeVersion) selectOutput(NO);
+        });
+        return;
+    }
     NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
     int saved=(int)[defaults integerForKey:setting(@"last")];
     int max=monitor ? monitor.maximum : 100;
@@ -80,7 +91,7 @@ static void outputChanged(void) {
     unsigned version=++routeVersion; // called only on worker
     forgetRoute();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),worker,^{
-        if(routeVersion==version) selectOutput();
+        if(routeVersion==version) selectOutput(YES);
     });
 }
 static void useSoftware(void) {
@@ -152,32 +163,45 @@ static CGEventRef mediaKey(CGEventTapProxy proxy,CGEventType type,CGEventRef eve
         return atomic_load(&listening)==2 ? NULL : event;
     }
 }
-static void startKeys(void) {
-    if(port && CFMachPortIsValid(port)){CGEventTapEnable(port,true);return;}
-    if(port){CFRelease(port);port=NULL;}
-    int level=2;
-    port=CGEventTapCreate(kCGSessionEventTap,kCGHeadInsertEventTap,kCGEventTapOptionDefault,
+static void closeKeys(void) {
+    if(port) { CFMachPortInvalidate(port); CFRelease(port); port=NULL; }
+    atomic_store(&listening,0);
+}
+static BOOL attachKeys(CGEventTapOptions options) {
+    port=CGEventTapCreate(kCGSessionEventTap,kCGHeadInsertEventTap,options,
                           CGEventMaskBit(NX_SYSDEFINED),mediaKey,NULL);
-    if(!port){
-        level=1;
-        port=CGEventTapCreate(kCGSessionEventTap,kCGHeadInsertEventTap,kCGEventTapOptionListenOnly,
-                              CGEventMaskBit(NX_SYSDEFINED),mediaKey,NULL);
-    }
-    if(port) {
-        CFRunLoopSourceRef src=CFMachPortCreateRunLoopSource(NULL,port,0);
-        CFRunLoopAddSource(CFRunLoopGetMain(),src,kCFRunLoopCommonModes);
-        CFRelease(src);
-        CGEventTapEnable(port,true);
-        atomic_store(&listening,level);
-    }else{
-        atomic_store(&listening,0);
+    if(!port)return NO;
+    CFRunLoopSourceRef src=CFMachPortCreateRunLoopSource(NULL,port,0);
+    if(!src){closeKeys();return NO;}
+    CFRunLoopAddSource(CFRunLoopGetMain(),src,kCFRunLoopCommonModes);
+    CFRelease(src);
+    CGEventTapEnable(port,true);
+    if(!CGEventTapIsEnabled(port)){closeKeys();return NO;}
+    atomic_store(&listening,options==kCGEventTapOptionDefault?2:1);
+    return YES;
+}
+static void startKeys(void) {
+    if(port && CFMachPortIsValid(port) && CGEventTapIsEnabled(port)
+       && atomic_load(&listening)==2)return;
+    closeKeys();
+    if(!attachKeys(kCGEventTapOptionDefault)) {
+        attachKeys(kCGEventTapOptionListenOnly);
         NSUserDefaults *prefs=NSUserDefaults.standardUserDefaults;
-        if(![prefs boolForKey:@"offeredAccess"]) {
+        if(!AXIsProcessTrusted() && ![prefs boolForKey:@"offeredAccess"]) {
             [prefs setBool:YES forKey:@"offeredAccess"];
             AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES});
         }
     }
     dispatch_async(worker,^{report(nil);});
+}
+// Retry briefly while the user is in Settings. No periodic polling after setup.
+static void waitForApproval(unsigned tries) {
+    if(!tries || atomic_load(&listening)==2)return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if(atomic_load(&listening)==2)return;
+        if(AXIsProcessTrusted()) startKeys();
+        waitForApproval(tries-1);
+    });
 }
 @interface Agent:NSObject<NSApplicationDelegate>
 @end
@@ -193,7 +217,7 @@ static void startKeys(void) {
     AudioObjectPropertyAddress route={kAudioHardwarePropertyDefaultOutputDevice,kAudioObjectPropertyScopeGlobal,0};
     AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject,&route,worker,
         ^(UInt32 count,const AudioObjectPropertyAddress *p){outputChanged();});
-    dispatch_async(worker,^{selectOutput();});
+    dispatch_async(worker,^{selectOutput(YES);});
     NSNotificationCenter *nc=NSWorkspace.sharedWorkspace.notificationCenter;
     for(NSString *name in @[NSWorkspaceDidWakeNotification,NSWorkspaceSessionDidBecomeActiveNotification,
                              NSWorkspaceScreensDidWakeNotification]){
@@ -205,15 +229,20 @@ static void startKeys(void) {
                      queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
         dispatch_async(worker,^{++routeVersion;forgetRoute();});
     }];
-    if(!port){
+    if(atomic_load(&listening)<2){
+        waitForApproval(60);
         [nc addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
                          queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n){
-            if(!port && AXIsProcessTrusted()) startKeys();
+            if(atomic_load(&listening)<2 && AXIsProcessTrusted()) startKeys();
         }];
     }
 }
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    startKeys();
+    return NO;
+}
 - (void)applicationWillTerminate:(NSNotification *)note {
-    if(port)CGEventTapEnable(port,false);
+    closeKeys();
     dispatch_sync(worker,^{forgetRoute();});
 }
 @end

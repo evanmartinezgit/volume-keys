@@ -1,0 +1,25 @@
+#!/bin/bash
+# The distribution only permits a per-user installation.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+if [[ "$EUID" == 0 ]]; then
+    echo "Use the current user installation in Installer." >&2
+    exit 1
+fi
+home=$(dscacheutil -q user -a uid "$EUID" | sed -n 's/^dir: //p')
+[[ "$home" == /* && "$home" != / && -d "$home" && -O "$home" ]] || exit 1
+label=local.evan.VolumeKeys
+app="$home/Applications/Volume Keys.app"
+agent="$home/Library/LaunchAgents/$label.plist"
+if [[ -L "$app" || -L "$agent" ]]; then
+    echo "Refusing to replace a symbolic link." >&2
+    exit 1
+fi
+if [[ -e "$app" && "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" != "$label" ]]; then
+    echo "Another application already uses this name." >&2
+    exit 1
+fi
+if [[ -e "$agent" && "$(plutil -extract Label raw -o - "$agent")" != "$label" ]]; then
+    echo "An unrelated login item already uses this name." >&2
+    exit 1
+fi

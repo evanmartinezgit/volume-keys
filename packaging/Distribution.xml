@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Volume Keys</title>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+  <domains enable_currentUserHome="true" enable_localSystem="false" enable_anywhere="false"/>
+  <allowed-os-versions><os-version min="14.4"/></allowed-os-versions>
+  <welcome file="Welcome.rtf" mime-type="application/rtf"/>
+  <conclusion file="Finish.rtf" mime-type="application/rtf"/>
+  <choices-outline><line choice="main"/></choices-outline>
+  <choice id="main" title="Volume Keys" visible="false">
+    <pkg-ref id="local.evan.VolumeKeys.installer"/>
+  </choice>
+  <pkg-ref id="local.evan.VolumeKeys.installer" onConclusion="none">VolumeKeys.pkg</pkg-ref>
+</installer-gui-script>

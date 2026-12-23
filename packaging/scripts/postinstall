@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[[ "$EUID" != 0 ]] || exit 1
+home=$(dscacheutil -q user -a uid "$EUID" | sed -n 's/^dir: //p')
+[[ "$home" == /* && "$home" != / && -d "$home" && -O "$home" ]] || exit 1
+label=local.evan.VolumeKeys
+app="$home/Applications/Volume Keys.app"
+bin="$app/Contents/MacOS/VolumeKeys"
+domain="gui/$EUID"
+agents="$home/Library/LaunchAgents"
+agent="$agents/$label.plist"
+[[ -x "$bin" && ! -L "$app" && ! -L "$agent" ]]
+[[ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" == "$label" ]]
+codesign --verify --strict "$app"
+mkdir -p "$agents"
+p=$(mktemp "$agents/.volume-keys.XXXXXXXX")
+trap 'unlink "$p" 2>/dev/null || true' EXIT
+plutil -create xml1 "$p"
+plutil -insert Label -string "$label" "$p"
+plutil -insert ProgramArguments -array "$p"
+plutil -insert ProgramArguments.0 -string "$bin" "$p"
+plutil -insert LimitLoadToSessionType -string Aqua "$p"
+plutil -insert RunAtLoad -bool true "$p"
+plutil -insert KeepAlive -dictionary "$p"
+plutil -insert KeepAlive.SuccessfulExit -bool false "$p"
+plutil -insert ThrottleInterval -integer 10 "$p"
+plutil -lint "$p"
+chmod 644 "$p"
+mv -f "$p" "$agent"
+trap - EXIT
+
+# A GUI session may not exist yet. In that case launchd reads the file at login.
+if launchctl print "$domain" >/dev/null 2>&1; then
+    if launchctl print "$domain/$label" >/dev/null 2>&1; then
+        launchctl bootout "$domain/$label" || true
+    fi
+    for delay in 0 1 2; do
+        sleep "$delay"
+        if launchctl bootstrap "$domain" "$agent"; then exit 0; fi
+    done
+    echo "LaunchAgent installed. Sign in again or check Login Items in System Settings." >&2
+fi
+exit 0
