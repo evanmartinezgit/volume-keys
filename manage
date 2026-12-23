@@ -1,0 +1,63 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+label=local.evan.VolumeKeys
+domain=gui/$(id -u)
+agent="$HOME/Library/LaunchAgents/$label.plist"
+app="$HOME/Applications/Volume Keys.app"
+service="$domain/$label"
+state="$HOME/Library/Application Support/Volume Keys/status.json"
+check_owned() {
+    if [[ -e "$app" ]] && [[ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" != "$label" ]]; then
+        echo "A different app is installed at $app. Leaving it in place." >&2
+        exit 1
+    fi
+    if [[ -f "$agent" ]] && [[ "$(plutil -extract Label raw -o - "$agent")" != "$label" ]]; then
+        echo "Unrelated LaunchAgent at $agent. Leaving it in place." >&2
+        exit 1
+    fi
+}
+stop_agent() {
+    if launchctl print "$service" >/dev/null 2>&1; then
+        launchctl bootout "$service"
+    fi
+}
+case "${1:-status}" in
+    install)
+        check_owned
+        ./build.sh
+        mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
+        plutil -create xml1 .build/agent.plist
+        p=.build/agent.plist
+        plutil -insert Label -string "$label" "$p"
+        plutil -insert ProgramArguments -array "$p"
+        plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/VolumeKeys" "$p"
+        plutil -insert LimitLoadToSessionType -string Aqua "$p"
+        plutil -insert RunAtLoad -bool true "$p"
+        plutil -insert KeepAlive -dictionary "$p"
+        plutil -insert KeepAlive.SuccessfulExit -bool false "$p"
+        plutil -insert ThrottleInterval -integer 10 "$p"
+        plutil -lint "$p"
+        stop_agent
+        ditto ".build/Volume Keys.app" "$app"
+        codesign --verify --strict "$app"
+        install -m 644 "$p" "$agent"
+        launchctl enable "$service"
+        launchctl bootstrap "$domain" "$agent"
+        ;;
+    status)
+        if launchctl print "$service" 2>/dev/null | grep -E 'state = |pid = |last exit code = '; then
+            if [[ -f "$state" ]]; then cat "$state";echo;fi
+        else echo 'Volume Keys is stopped.'; fi
+        ;;
+    stop) stop_agent ;;
+    start) launchctl bootstrap "$domain" "$agent" ;;
+    restart) launchctl kickstart -k "$service" ;;
+    uninstall)
+        check_owned
+        stop_agent
+        rm -f "$agent" "$state"
+        if [[ -d "$app" ]];then mv "$app" "$HOME/.Trash/Volume Keys-$(date +%s).app";fi
+        ;;
+    *) echo "Usage: ./manage install|start|stop|restart|status|uninstall";exit 2 ;;
+esac
